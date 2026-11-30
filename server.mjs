@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {read, update} from './server/store.mjs';
 import {pages, metadata, exists, structuredData} from './src/seo.js';
 import {photos} from './src/photos.js';
@@ -9,14 +10,17 @@ import {tours} from './src/catalog.js';
 import {audit} from './server/audit.mjs';
 import {buildHead, esc} from './src/head.js';
 
-const prod = process.argv.includes('--production');
+const isVercel = Boolean(process.env.VERCEL);
+const prod = process.argv.includes('--production') || isVercel;
 const port = Number(process.env.PORT || 5173);
 const vite = prod ? null : await (await import('vite')).createServer({
   server: {middlewareMode: true},
   appType: 'custom',
 });
 
-await fs.mkdir('data', {recursive: true});
+if (!isVercel) {
+  await fs.mkdir('data', {recursive: true});
+}
 
 const send = (res, status, body, type = 'text/html; charset=utf-8') => {
   res.writeHead(status, {'Content-Type': type, 'Cache-Control': 'no-store'});
@@ -25,7 +29,9 @@ const send = (res, status, body, type = 'text/html; charset=utf-8') => {
 const json = (res, status, obj) => send(res, status, JSON.stringify(obj), 'application/json');
 
 function localIds() {
-  return Object.keys(photos).filter((id) => existsSync(path.join('public', 'photos', photos[id].file)));
+  return Object.keys(photos).filter((id) =>
+    existsSync(path.join(process.cwd(), 'public', 'photos', photos[id].file))
+  );
 }
 
 function imageUrl(id, origin) {
@@ -35,7 +41,10 @@ function imageUrl(id, origin) {
 }
 
 async function page(pathname, origin, state) {
-  let template = await fs.readFile(prod ? 'dist/client/index.html' : 'index.html', 'utf8');
+  const prodTemplate = existsSync(path.join(process.cwd(), 'dist', 'server', 'index.html'))
+    ? path.join(process.cwd(), 'dist', 'server', 'index.html')
+    : path.join(process.cwd(), 'dist', 'client', 'index.html');
+  let template = await fs.readFile(prod ? prodTemplate : path.join(process.cwd(), 'index.html'), 'utf8');
   if (vite) template = await vite.transformIndexHtml(pathname, template);
   const {render} = prod
     ? await import('./dist/server/entry-server.js')
@@ -61,6 +70,16 @@ async function page(pathname, origin, state) {
 }
 
 function readBody(req) {
+  if (req.body !== undefined) {
+    if (typeof req.body === 'string') {
+      try {
+        return Promise.resolve(req.body ? JSON.parse(req.body) : {});
+      } catch {
+        return Promise.reject(Object.assign(new Error('JSON inválido'), {status: 400}));
+      }
+    }
+    return Promise.resolve(req.body && typeof req.body === 'object' ? req.body : {});
+  }
   return new Promise((resolve, reject) => {
     let raw = '';
     let settled = false;
@@ -92,10 +111,20 @@ function readBody(req) {
   });
 }
 
+function resolveOrigin(req) {
+  if (process.env.SITE_URL) return process.env.SITE_URL.replace(/\/$/, '');
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
+  if (process.env.VERCEL_URL) return `https://${process.env.VERCEL_URL}`;
+  const proto = req.headers?.['x-forwarded-proto'] || 'http';
+  const host = req.headers?.['x-forwarded-host'] || req.headers?.host;
+  if (isVercel && host) return `${proto}://${host}`;
+  return `http://localhost:${port}`;
+}
+
 async function route(req, res) {
-  const url = new URL(req.url, `http://localhost:${port}`);
+  const origin = resolveOrigin(req);
+  const url = new URL(req.url, origin);
   const pathname = url.pathname.replace(/\/$/, '') || '/';
-  const origin = process.env.SITE_URL || `http://localhost:${port}`;
   const state = read();
 
   if (pathname === '/robots.txt') {
@@ -186,7 +215,7 @@ function defaultsOf(target) {
   return metadata(target, {seo: {}});
 }
 
-const handler = (req, res) => route(req, res).catch((error) => {
+export const handler = (req, res) => route(req, res).catch((error) => {
   vite?.ssrFixStacktrace(error);
   console.error(error);
   if (!res.headersSent) {
@@ -196,9 +225,14 @@ const handler = (req, res) => route(req, res).catch((error) => {
   else res.end();
 });
 
-http.createServer((req, res) => {
-  if (vite) vite.middlewares(req, res, () => handler(req, res));
-  else handler(req, res);
-}).listen(port, '127.0.0.1', () => {
-  console.log(`Amazonía Tours React: http://localhost:${port}`);
-});
+export default handler;
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (!isVercel && isMain) {
+  http.createServer((req, res) => {
+    if (vite) vite.middlewares(req, res, () => handler(req, res));
+    else handler(req, res);
+  }).listen(port, '127.0.0.1', () => {
+    console.log(`Amazonía Tours React: http://localhost:${port}`);
+  });
+}

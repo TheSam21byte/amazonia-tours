@@ -1,7 +1,10 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-const file = path.join(process.cwd(), 'data', 'state.json');
+const file = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'amazonia-tours-state.json')
+  : path.join(process.cwd(), 'data', 'state.json');
 const initial = {seo: {}, reservas: [], audits: []};
 
 export const read = () => {
@@ -12,7 +15,10 @@ export const read = () => {
   }
 };
 
-export const save = (state) => fs.writeFileSync(file, JSON.stringify(state, null, 2));
+export const save = (state) => {
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  fs.writeFileSync(file, JSON.stringify(state, null, 2));
+};
 
 let queue = Promise.resolve();
 
